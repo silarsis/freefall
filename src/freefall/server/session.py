@@ -437,10 +437,6 @@ class Session:
         # Clients from before capture modes limited capture to the target app.
         # ("app" without a target app: the client captures nothing.)
         self.capture_mode = capture or ("app" if self.target_app else "screen")
-        self.ongoing = (
-            self.owner and self.consent and self.mode == "drive"
-            and self.platform == "windows" and data.get("ongoing") is True
-        )
         asked = data.get("confirmations")
         if asked is True:
             self.confirmations = True  # anyone may ask for confirmations
@@ -450,6 +446,10 @@ class Session:
         if platform is not None and platform not in PLATFORMS:
             raise ValueError("invalid platform")
         self.platform = platform
+        self.ongoing = (
+            self.owner and self.consent and self.mode == "drive"
+            and self.platform == "windows" and data.get("ongoing") is True
+        )
         if data.get("app_notes") is False:
             self.app_notes = False
         await self.emit(
