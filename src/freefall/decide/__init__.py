@@ -8,6 +8,7 @@ Specs:
   jev[:<model>]                  TypeSafe Jev (optional)
   jev:openrouter:<model>         Jev through OpenRouter's Decisions API,
                                  e.g. jev:openrouter:typesafe/jev-1.14
+  laya[:<model>]                 local Laya System One (English, text only)
   nemotron[:<model>]             NVIDIA Nemotron 3.5 Decision on your own
                                  vLLM or SGLang server (text only, no key)
 """
@@ -33,6 +34,7 @@ DECIDERS: dict[str, str] = {
     "structured": "structured",
     "jev": "jev",
     "typesafe": "jev",
+    "laya": "laya",
     "nemotron": "nemotron",
 }
 
