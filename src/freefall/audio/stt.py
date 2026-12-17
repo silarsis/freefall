@@ -299,7 +299,10 @@ class LocalWhisper(OpenAITranscription):
                 f"Local Whisper error (HTTP {resp.status_code}). Try again or type.",
             )
         try:
-            return (resp.json().get("text") or "").strip()
+            text = (resp.json().get("text") or "").strip()
+            if self.model.lower().startswith("qwen3-asr"):
+                return text.partition("<asr_text>")[2].strip() if "<asr_text>" in text else text
+            return text
         except (ValueError, AttributeError):
             raise LocalSpeechError(
                 "Local Whisper answer unreadable.", "Local Whisper returned an unreadable answer."
