@@ -39,10 +39,56 @@ pub fn find_target(name: &str) -> Result<TargetBinding, String> {
 /// Capture, UI Automation, input and the process probe. `target` is the
 /// bound instance in Private mode; None for full screen.
 pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backends, String> {
+    let input = input::WinInput::default();
     Ok(Backends {
         capture: Box::new(capture::WinCapture::new(target)?),
-        ax: Box::new(ax::WinAx::new(background)?),
-        input: Box::new(input::WinInput::default()),
+        ax: Box::new(ax::WinAx::new(background, input.launched.clone())?),
+        input: Box::new(input),
         probe: Box::new(probe::WinProbe),
     })
+}
+
+/// Packaged apps may hand off to another PID. Wait for a visible app window
+/// and check the image before binding, even when an instance already exists.
+pub(crate) fn launch(exe: &str) -> Result<TargetBinding, String> {
+    use std::time::{Duration, Instant};
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut buf = [0u16; 512];
+    // SAFETY: the API receives the size of the writable slice.
+    let len = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if len == 0 || len >= buf.len() {
+        return Err("cannot locate Windows system directory".into());
+    }
+    let path = std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len])).join(exe);
+    let mut child = std::process::Command::new(&path)
+        .spawn()
+        .map_err(|e| format!("launch {exe}: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut ready = None;
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())?
+            && !status.success()
+        {
+            return Err(format!("{exe} exited with {status}"));
+        }
+        let target = find_target(exe).ok().filter(|t| {
+            let image = probe::image_path(t.pid).unwrap_or_default().to_ascii_lowercase();
+            image == path.to_string_lossy().to_ascii_lowercase()
+                || image.starts_with(r"c:\program files\windowsapps\microsoft.")
+                    && (image.contains(r"\microsoft.windowsnotepad_") || image.contains(r"\microsoft.paint_"))
+        });
+        if let Some(t) = target {
+            let (prev, since) = *ready.get_or_insert((t, Instant::now()));
+            if prev == t && since.elapsed() >= Duration::from_secs(1) {
+                return Ok(t);
+            }
+            if prev == t {
+                continue;
+            }
+        }
+        ready = None;
+    }
+    Err(format!("no trusted visible window for {exe} after launch"))
 }

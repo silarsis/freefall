@@ -52,7 +52,10 @@ fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("uia: {what}: {e}")
 }
 
+type LaunchedWindow = std::rc::Rc<std::cell::Cell<Option<isize>>>;
+
 pub struct WinAx {
+    launched: LaunchedWindow,
     /// Background mode (#747): focus-stealing UIA actions are refused.
     background: bool,
     uia: IUIAutomation,
@@ -63,7 +66,7 @@ pub struct WinAx {
 }
 
 impl WinAx {
-    pub fn new(background: bool) -> Result<WinAx, String> {
+    pub fn new(background: bool, launched: LaunchedWindow) -> Result<WinAx, String> {
         // SAFETY: COM is initialized (MTA) by win::init.
         unsafe {
             let uia: IUIAutomation =
@@ -78,6 +81,7 @@ impl WinAx {
                 .map_err(err("tree filter"))?;
             Ok(WinAx {
                 background,
+                launched,
                 uia,
                 cache,
                 store: Vec::new(),
@@ -183,6 +187,11 @@ impl Accessibility for WinAx {
         // Only the target's own top-level windows: no other process is read.
         let windows = probe::windows();
         for (hwnd, _) in winlist::paint_order(&windows, target).into_iter().rev() {
+            // After an in-session launch, never offer older documents as
+            // element targets, even when their labels and positions match.
+            if self.launched.get().is_some_and(|new| new != hwnd) {
+                continue;
+            }
             // A Store app is read from its CoreWindow: the frame around it
             // belongs to the frame host, and to_ax drops other processes' nodes.
             let (pid, root) = probe::owner_of(probe::hwnd(hwnd));
@@ -254,6 +263,22 @@ impl Accessibility for WinAx {
             }
         }
         .map_err(err("act"))?;
+        // Return evidence only for an exact whole-document write into a
+        // blank new editor. Never include the document contents in the ack.
+        if let UiaAct::SetValue(expected) = &act
+            && self.launched.get().is_some()
+            && e.control_type == uia::control::DOCUMENT
+            && current.as_deref() == Some("")
+        {
+            // SAFETY: the same non-password pattern just used to set the value.
+            let readback = unsafe {
+                live.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                    .and_then(|p| p.CurrentValue())
+            };
+            if readback.is_ok_and(|actual| actual.to_string() == *expected) {
+                return Ok("ax-new-document-verified");
+            }
+        }
         Ok(act.via())
     }
 }

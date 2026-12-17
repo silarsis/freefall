@@ -5,10 +5,23 @@ backends. One binary, `freefall-windows`, talks to the brain over the loopback
 WebSocket like the macOS app does.
 
 ```
-freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
+freefall-windows [--launch] [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
                  [--mode dry-run|background|guide] [--private APP] [--seconds N]
 freefall-windows --fake ...      # fake backends, any OS: nothing captured or touched
 ```
+
+To start an app before binding, put `--launch` first. For example, run
+`freefall-windows --launch --mode background --private notepad --text "Describe the active document"`.
+Only Notepad and Paint (`mspaint`) are supported. The client starts the system
+executable without arguments. Windows may reuse an existing process and bring
+it to the foreground. Private capture includes all visible windows of that
+process. Launch does not guarantee a blank document. The switch is rejected
+in fake, dry-run and guide sessions. During an existing private background
+session the model can issue `open "Notepad"` or `open "mspaint"` for the bound app
+without the startup switch. This requires a running app at session start.
+Freefall checks for a new window owned by the original process before reporting
+success. A separate process or a reused tab may still open, but the command
+reports failure and the session never switches processes.
 
 Dry-run is the default. Full screen is the default capture scope; `--private
 APP` (the executable name, e.g. `notepad`) binds the session to the topmost
@@ -110,18 +123,18 @@ particular apps, Windows versions and display configurations.
 ## Packaging
 
 `packaging/build-msi.ps1` builds `Freefall-<version>-x64.msi` (WiX 5, pinned):
-the release client in `bin\` (added to PATH), the python.org Windows
-embeddable Python in `brain\python\` (version and SHA-256 pinned in the
+the release client in `bin` (added to PATH), the python.org Windows
+embeddable Python in `brain\python` (version and SHA-256 pinned in the
 script), the brain and its dependencies next to it, `freefall-brain.cmd`
 to start it on loopback, and `freefall.cmd`, the Start menu entry. Only
-`bin\` goes on PATH, so `bin\freefall-brain.cmd` runs the brain launcher one
+`bin` goes on PATH, so `bin\freefall-brain.cmd` runs the brain launcher one
 folder up: `freefall-brain.cmd` (arguments pass through, e.g. `--port 8799`)
 and `freefall-windows` both work by name in a new terminal (public #1105).
 
 - **Started by hand.** `freefall-windows` run from a terminal, without
   `--fake`, starts the bundled brain itself when nothing listens at `--brain`
   (public #1213: it used to stop at "connection refused"). It finds the brain
-  one folder above its own `bin\` (`brain\python\python.exe`), runs it the
+  one folder above its own `bin` (`brain\python\python.exe`), runs it the
   way `freefall-brain.cmd` does on the `--brain` port, waits up to a minute
   for it to listen, prints its notes (a missing model key, for one), and
   stops it when the run ends; the brain also exits when the client's pipe to

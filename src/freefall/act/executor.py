@@ -28,6 +28,7 @@ class ExecResult:
     injected: bool = False
     error: str | None = None
     opened_app: str | None = None
+    observed_via: str | None = None
 
 
 class Executor:

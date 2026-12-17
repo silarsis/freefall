@@ -115,6 +115,33 @@ fn frames_say_they_were_captured_after_the_inputs_before_them() {
 }
 
 #[test]
+fn slow_plans_keep_old_coordinates_only_in_dry_run() {
+    for mode in [Mode::DryRun, Mode::Drive] {
+        let (mut c, mut brain, h) = if mode == Mode::Drive {
+            drive_session() // Already captured frame 1, with fake input and simulated consent.
+        } else {
+            session(mode, false)
+        };
+        for _ in 0..17 {
+            assert!(c.capture_once().unwrap());
+            brain.expect("media");
+            brain.expect(ev::FRAME_META);
+        }
+        let r = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id": "slow", "line": "click 10 20", "frame_seq": 1}]),
+        );
+        if mode == Mode::DryRun {
+            assert_eq!(r[0]["observed"]["via"], "dry-run");
+        } else {
+            assert_eq!(r[0]["error"], "no_frame_mapping");
+        }
+        assert!(h.posted.borrow().is_empty());
+    }
+}
+
+#[test]
 fn commands_inherit_the_batch_frame_unless_they_name_their_own() {
     let (mut c, mut brain, h) = session(Mode::DryRun, false);
     assert!(c.capture_once().unwrap());
@@ -1041,4 +1068,15 @@ fn off_target_window_hints_stay_gated_to_exact_windows_background_post_failures(
     );
     assert_eq!(r[0]["error"], "no_target_app");
     assert!(c.refusal_hints().next().is_none());
+}
+
+#[test]
+fn takeover_during_drive_planning_stops_before_the_first_command() {
+    let (mut c, mut brain, h) = drive_session();
+    c.send_text("scroll down").unwrap();
+    brain.expect("input.text.append");
+    assert_eq!(c.on_user_event(CLICK).unwrap(), Decision::Interrupt);
+    assert!(c.stopped());
+    assert_eq!(brain.expect("computer.input.nack")["scope"], json!("user-input"));
+    assert!(h.posted.borrow().is_empty());
 }

@@ -302,6 +302,7 @@ class Session:
         # The brain's half of the owner proof (Hub.owner_proof), sent back in
         # session.created so the app knows this is the brain it started.
         self.owner_proof = None
+        self.ongoing = False
         # The client's OS from session.create (macos, windows, linux); None
         # until a client names one: the brain's own OS (platforms.py).
         self.platform = None
@@ -436,6 +437,10 @@ class Session:
         # Clients from before capture modes limited capture to the target app.
         # ("app" without a target app: the client captures nothing.)
         self.capture_mode = capture or ("app" if self.target_app else "screen")
+        self.ongoing = (
+            self.owner and self.consent and self.mode == "drive"
+            and self.platform == "windows" and data.get("ongoing") is True
+        )
         asked = data.get("confirmations")
         if asked is True:
             self.confirmations = True  # anyone may ask for confirmations
@@ -903,6 +908,7 @@ class Session:
             frame_ready=lambda f: self.frame_hold(f) is None and (self.fresh_after is None or f.t > self.fresh_after),
             config=BrainConfig(
                 dry_run=self.mode == "dry-run",
+                ongoing=self.ongoing and self.mode == "drive",
                 max_turns=cfg.turns_for(self.mode),
                 max_seconds=cfg.max_seconds,
                 max_tokens=cfg.max_tokens,
@@ -912,7 +918,10 @@ class Session:
                 language=cfg.stt_language,
                 guide=guide,
                 platform=self.platform,
-                app_client=not self.local,
+                # Desktop Drive uses Start and task switching, not private open commands.
+                app_client=not self.local and not (
+                    self.platform == "windows" and self.mode == "drive" and not self.target_app
+                ),
                 background=self.mode == "background",
                 private_drive=self.mode == "drive" and self.capture_mode == "app" and bool(self.target_app),
                 # Drawing is a client feature: only a client that says it
@@ -1119,7 +1128,7 @@ class Session:
         try:
             await self.publish_tasks()
             await self.label("Thinking")
-            async with asyncio.timeout(self.cfg.max_seconds):
+            async with asyncio.timeout(None if self.ongoing and self.mode == "drive" else self.cfg.max_seconds):
                 await self.fresh(allow_held=True)
                 self.planning = b
                 try:

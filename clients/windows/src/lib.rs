@@ -33,6 +33,7 @@ pub mod win;
 
 use freefall_client_core::fakes;
 use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
+use freefall_client_core::transport::OwnerProof;
 
 pub const CLIENT_NAME: &str = concat!(
     "freefall-windows/",
@@ -56,32 +57,77 @@ pub fn disclosure(a: &Args) -> String {
     )
 }
 
+// A leading switch keeps launch local to Windows and out of model-controlled text.
+fn parse_windows(args: &[String]) -> Result<(Args, Option<&'static str>), String> {
+    let launch = args.first().is_some_and(|s| s == "--launch");
+    let args = if launch { &args[1..] } else { args };
+    let a = runner::parse_args(args)
+        .map_err(|e| format!("{e}\nWindows: --launch --mode background --private notepad|mspaint"))?;
+    if !launch {
+        return Ok((a, None));
+    }
+    if a.fake || a.mode != freefall_client_core::protocol::Mode::Background {
+        return Err("--launch requires a real background session".into());
+    }
+    let exe = launch_executable(a.private.as_deref().unwrap_or_default())?;
+    Ok((a, Some(exe)))
+}
+
+fn launch_executable(name: &str) -> Result<&'static str, String> {
+    let exe = match name.to_ascii_lowercase().as_str() {
+        "notepad" | "notepad.exe" => "notepad.exe",
+        "mspaint" | "mspaint.exe" => "mspaint.exe",
+        _ => return Err("bad_command: unsupported Windows app".into()),
+    };
+    Ok(exe)
+}
+
 /// The binary: `--fake` runs the fake backends on any OS; otherwise the real
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let a = match runner::parse_args(&args) {
+    let owned = args.first().is_some_and(|x| x == "--owned");
+    let args = if owned { &args[1..] } else { &args[..] };
+    let act = owned && args.first().is_some_and(|x| x == "--act");
+    let (mut a, launch) = match parse_windows(if act { &args[1..] } else { args }) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("{e}");
             return 2;
         }
     };
+    let owner = if owned {
+        match OwnerProof::read() {
+            Ok(proof) => Some(proof),
+            Err(e) => return runner::exit_code(Err(e)),
+        }
+    } else {
+        None
+    };
+    if act {
+        if a.text.is_none() || a.mode != freefall_client_core::protocol::Mode::DryRun || launch.is_some() {
+            return runner::exit_code(Err("Act requires a task and no other mode".into()));
+        }
+        a.mode = freefall_client_core::protocol::Mode::Drive;
+    }
     let print = |line: String| println!("{line}");
     let result = if a.fake {
         // --fake never starts a brain: it is the Start menu entry's check
         // for one that already answers.
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
-        runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print).map_err(explain)
+        runner::run_owned(CLIENT_NAME, &a, backends, RunHooks::fake(), print, owner).map_err(explain)
+    } else if owned {
+        eprintln!("{}", disclosure(&a));
+        real(&a, launch, print, owner)
     } else {
-        run_real(&a, print)
+        run_real(&a, launch, print)
     };
     runner::exit_code(result)
 }
 
 /// A real run, with the bundled brain started first when none listens
 /// (public #1213), before anything is shared.
-fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
+fn run_real(a: &Args, launch: Option<&str>, print: impl FnMut(String)) -> Result<(), String> {
     let exe = std::env::current_exe().unwrap_or_default();
     let mut started = brain::ensure(&a.brain, &exe, brain::START_WAIT)?;
     if let Some(b) = &started {
@@ -90,7 +136,7 @@ fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
         }
     }
     eprintln!("{}", disclosure(a));
-    let result = real(a, print);
+    let result = real(a, launch, print, None);
     match &mut started {
         // The brain this run started: if it died, its own output says why.
         Some(b) => result.map_err(|e| match b.exited() {
@@ -112,9 +158,12 @@ pub fn explain(error: String) -> String {
 }
 
 #[cfg(windows)]
-fn real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
+fn real(a: &Args, launch: Option<&str>, output: impl FnMut(String), owner: Option<OwnerProof>) -> Result<(), String> {
     win::init()?;
-    let target = a.private.as_deref().map(win::find_target).transpose()?;
+    let target = match launch {
+        Some(exe) => Some(win::launch(exe)?),
+        None => a.private.as_deref().map(win::find_target).transpose()?,
+    };
     let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
     let monitor = win::monitor::Monitor::start()?;
     let hooks = RunHooks {
@@ -123,11 +172,11 @@ fn real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
         // The session owns the monitor; the hooks come off when it ends.
         user_events: Box::new(move || monitor.drain()),
     };
-    runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
+    runner::run_owned(CLIENT_NAME, a, backends, hooks, output, owner)
 }
 
 #[cfg(not(windows))]
-fn real(_: &Args, _: impl FnMut(String)) -> Result<(), String> {
+fn real(_: &Args, _: Option<&str>, _: impl FnMut(String), _: Option<OwnerProof>) -> Result<(), String> {
     let _ = RunHooks {
         target: FAKE_TARGET,
         user_events: Box::new(Vec::new),
@@ -138,6 +187,40 @@ fn real(_: &Args, _: impl FnMut(String)) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_launch_accepts_only_bare_app_names() {
+        assert_eq!(launch_executable("NOTEPAD").unwrap(), "notepad.exe");
+        assert_eq!(launch_executable("mspaint.exe").unwrap(), "mspaint.exe");
+        for name in [
+            r"C:\notepad.exe",
+            "notepad file",
+            "notepad.exe.exe",
+            "cmd",
+            "https://example.org",
+        ] {
+            assert!(launch_executable(name).is_err());
+        }
+    }
+
+    #[test]
+    fn launch_requires_explicit_live_scope() {
+        let parse = |s: &str| parse_windows(&s.split_whitespace().map(String::from).collect::<Vec<_>>());
+        assert_eq!(
+            parse("--launch --mode background --private NotePad.exe").unwrap().1,
+            Some("notepad.exe")
+        );
+        assert_eq!(parse("--text --launch").unwrap().1, None);
+        for args in [
+            "--launch --private notepad",
+            "--launch --mode background --private notepad --fake",
+            "--launch --mode background --private ../notepad.exe",
+            "--launch --mode background --private cmd",
+            "--launch --mode background",
+        ] {
+            assert!(parse(args).is_err(), "{args}");
+        }
+    }
 
     #[test]
     fn client_name_reports_the_package_release() {
@@ -173,7 +256,7 @@ mod tests {
     fn real_backends_say_where_they_run() {
         #[cfg(not(windows))]
         assert!(
-            real(&runner::parse_args(&[]).unwrap(), |_| {})
+            real(&runner::parse_args(&[]).unwrap(), None, |_| {}, None)
                 .unwrap_err()
                 .contains("Windows only")
         );

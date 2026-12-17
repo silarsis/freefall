@@ -421,3 +421,52 @@ def test_client_clock_mapping_needs_both_clocks():
     assert client_to_session(None, f) is None
     assert client_to_session(4.5, None) is None
     assert client_to_session(4.5, Frame(b"", 1, 1, 10.0)) is None
+
+
+@pytest.mark.parametrize(
+    "requested,readback,verified",
+    [
+        ("Example", "ax-new-document-verified", True),
+        ("Example", "ax-value", False),
+        ("EXAMPLE", "ax-new-document-verified", False),
+    ],
+)
+def test_new_document_requires_open_and_exact_readback(monkeypatch, requested, readback, verified):
+    from freefall.decide.fake import FakeDecider
+
+    as_brain_host(monkeypatch, "windows")
+    planner = FakeProvider(script=['done "already visible"\n', 'open "Notepad"\n', 'type #1 "Example"\n'])
+    decider = FakeDecider({"risk": 0, "step_done": 0.99})
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
+    monkeypatch.setattr("freefall.server.session.get_decider", lambda *_: decider)
+
+    async def run():
+        async with client(decider="fake", target="Notepad", platform="windows") as (ws, s):
+            await send(ws, "ax.elements", **payload(FIELD))
+            task = f'Open a new Notepad window and type "{requested}" without saving it.'
+            await send(ws, "input.text.append", text=task)
+            for line, via in [
+                ('done "already visible"', "noop"),
+                ('open "Notepad"', "app-launch"),
+                ('type #1 "Example"', readback),
+            ]:
+                cmd = (await until(ws, "computer.commands"))["cmds"][0]
+                assert cmd["line"] == line
+                reply = dict(cmd_id=cmd["cmd_id"], at=1, ok=True, observed={"via": via})
+                await send(ws, "computer.command.results", results=[reply])
+            if verified:
+                await until(ws, "task.updated", state="done")
+            else:
+                await until(ws, "error", code="unverified")
+            assert len(planner.calls) == 3
+            assert not any("step_done" in call["questions"] for call in decider.calls)
+
+    asyncio.run(run())
+
+
+def test_literal_document_goal_excludes_extra_steps():
+    from freefall.brain.loop import document_goal
+
+    assert document_goal('Open Editor.exe then type "MiXeD"') == ("editor", "MiXeD")
+    assert document_goal('Open Editor and type "example" and save it') is None
+    assert document_goal('Open Editor and type "example" then press Enter') is None

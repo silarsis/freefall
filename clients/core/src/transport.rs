@@ -53,26 +53,92 @@ pub fn loopback_addr(url: &str) -> Result<SocketAddr, String> {
     Ok(addr)
 }
 
+/// One-use proofs computed by the launcher. The long-lived owner key stays
+/// with the parent and brain, never in command arguments or the wire format.
+pub struct OwnerProof {
+    nonce: String,
+    app: String,
+    brain: String,
+}
+
+impl OwnerProof {
+    pub fn read() -> Result<Self, String> {
+        use std::io::{IsTerminal, Read};
+        if std::io::stdin().is_terminal() {
+            return Err("owner proof requires a launcher pipe".into());
+        }
+        let mut line = String::new();
+        std::io::stdin()
+            .take(256)
+            .read_to_string(&mut line)
+            .map_err(|e| e.to_string())?;
+        let parts: Vec<_> = line.split_whitespace().collect();
+        if parts.len() != 3
+            || !parts
+                .iter()
+                .all(|p| p.len() == 64 && p.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err("invalid owner proof".into());
+        }
+        Ok(Self {
+            nonce: parts[0].into(),
+            app: parts[1].into(),
+            brain: parts[2].into(),
+        })
+    }
+
+    fn verify(&self, text: &str) -> Result<(), String> {
+        let event: serde_json::Value = serde_json::from_str(text).map_err(|_| "invalid brain reply")?;
+        if event["type"] != "session.created" || event["data"]["owner_proof"] != self.brain {
+            return Err("brain identity check failed".into());
+        }
+        Ok(())
+    }
+}
+
 pub struct WsTransport {
+    owner: Option<OwnerProof>,
     ws: WebSocket<TcpStream>,
 }
 
 impl WsTransport {
+    pub fn with_owner(mut self, owner: Option<OwnerProof>) -> Self {
+        self.owner = owner;
+        self
+    }
+
     pub fn connect(url: &str, timeout: Duration) -> Result<Self, String> {
         let addr = loopback_addr(url)?;
         let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("cannot reach the brain: {e}"))?;
         stream.set_nodelay(true).ok();
         stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
         let (ws, _resp) = tungstenite::client::client(url, stream).map_err(|e| format!("handshake failed: {e}"))?;
-        Ok(WsTransport { ws })
+        Ok(WsTransport { ws, owner: None })
     }
 }
 
 impl Transport for WsTransport {
     fn send_text(&mut self, text: String) -> Result<(), String> {
+        let text = if let Some(owner) = &self.owner {
+            let mut msg: serde_json::Value = serde_json::from_str(&text).map_err(|_| "invalid create")?;
+            if msg["type"] != "session.create" {
+                return Err("brain authentication pending".into());
+            }
+            if msg["data"]["mode"] == "drive" {
+                msg["data"]["ongoing"] = true.into();
+            }
+            msg["data"]["owner_nonce"] = owner.nonce.clone().into();
+            msg["data"]["owner_proof"] = owner.app.clone().into();
+            msg.to_string()
+        } else {
+            text
+        };
         self.ws.send(Message::text(text)).map_err(|e| e.to_string())
     }
     fn send_binary(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+        if self.owner.is_some() {
+            return Err("brain authentication pending".into());
+        }
         self.ws.send(Message::binary(bytes)).map_err(|e| e.to_string())
     }
     fn recv(&mut self, timeout: Duration) -> Result<Option<Incoming>, String> {
@@ -82,7 +148,13 @@ impl Transport for WsTransport {
             .map_err(|e| e.to_string())?;
         loop {
             return match self.ws.read() {
-                Ok(Message::Text(t)) => Ok(Some(Incoming::Text(t.as_str().to_string()))),
+                Ok(Message::Text(t)) => {
+                    if let Some(owner) = &self.owner {
+                        owner.verify(t.as_str())?;
+                        self.owner = None;
+                    }
+                    Ok(Some(Incoming::Text(t.as_str().to_string())))
+                }
                 Ok(Message::Binary(b)) => Ok(Some(Incoming::Binary(b.to_vec()))),
                 Ok(Message::Close(_)) => Ok(Some(Incoming::Closed)),
                 Ok(_) => continue, // ping/pong: tungstenite answers on the next write
@@ -141,5 +213,31 @@ mod tests {
         assert!(loopback_addr("ws://127.0.0.1:8765/other").is_err());
         let with_credentials = format!("ws://user{}127.0.0.1:8765/v1/session", '@');
         assert!(loopback_addr(&with_credentials).is_err());
+    }
+}
+
+#[cfg(test)]
+mod owner_tests {
+    use super::*;
+
+    #[test]
+    fn authenticate_before_dispatch() {
+        let proof = OwnerProof {
+            nonce: "n".into(),
+            app: "a".into(),
+            brain: "b".into(),
+        };
+        assert!(
+            proof
+                .verify(r#"{"type":"session.created","data":{"owner_proof":"b"}}"#)
+                .is_ok()
+        );
+        for msg in [
+            r#"{"type":"session.created","data":{"owner_proof":"a"}}"#,
+            r#"{"type":"session.created","data":{}}"#,
+            r#"{"type":"computer.commands","data":{"owner_proof":"b"}}"#,
+        ] {
+            assert!(proof.verify(msg).is_err());
+        }
     }
 }

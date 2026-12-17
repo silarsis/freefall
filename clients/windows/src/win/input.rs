@@ -33,6 +33,7 @@ use crate::winlist;
 #[derive(Default)]
 pub struct WinInput {
     held: Held,
+    pub(super) launched: std::rc::Rc<std::cell::Cell<Option<isize>>>,
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -271,6 +272,30 @@ impl WinInput {
 }
 
 impl Input for WinInput {
+    fn open_app(&mut self, name: &str, target: TargetBinding) -> Result<(), String> {
+        let exe = crate::launch_executable(name)?;
+        if probe::start_time(target.pid) != Some(target.start_time) {
+            return Err("no_target_app".into());
+        }
+        let before = probe::windows();
+        let opened = super::launch(exe)?;
+        if opened != target {
+            return Err("off_target_app".into());
+        }
+        let windows = probe::windows();
+        let mut new = windows
+            .iter()
+            .filter(|(hwnd, w)| w.on_screen && w.owner == target && !before.iter().any(|(old, _)| old == hwnd));
+        let Some((hwnd, _)) = new.next() else {
+            return Err("bad_command: no new window in the bound app".into());
+        };
+        if new.next().is_some() {
+            return Err("bad_command: ambiguous new window".into());
+        }
+        self.launched.set(Some(*hwnd));
+        Ok(())
+    }
+
     fn name(&self) -> &'static str {
         "win32"
     }

@@ -52,14 +52,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
+    // Standalone callers have no launcher consent or authenticated session.
     if a.mode == Mode::Drive {
         return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
     }
@@ -164,14 +157,29 @@ pub fn run_with_output(
     a: &Args,
     backends: Backends,
     hooks: RunHooks,
-    mut output: impl FnMut(String),
+    output: impl FnMut(String),
 ) -> Result<(), String> {
+    run_owned(client_name, a, backends, hooks, output, None)
+}
+
+pub fn run_owned(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
+    hooks: RunHooks,
+    mut output: impl FnMut(String),
+    owner: Option<crate::transport::OwnerProof>,
+) -> Result<(), String> {
+    if a.mode == Mode::Drive && owner.is_none() {
+        return Err("Drive requires a launcher session".into());
+    }
     // Don't submit a task the client would abandon at once.
     if a.text.is_some() && a.seconds == 0 {
         return Err(TASK_TIMEOUT.into());
     }
     let mut cfg = ClientConfig::new(client_name);
     cfg.mode = a.mode;
+    cfg.drive_consent = a.mode == Mode::Drive && owner.is_some();
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -190,7 +198,7 @@ pub fn run_with_output(
             name: name.clone(),
         };
     }
-    let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
+    let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?.with_owner(owner);
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
     let created = c.start(Duration::from_secs(5))?;
@@ -230,7 +238,11 @@ pub fn run_with_output(
         output(format!("say: {s}"));
     }
     if c.stopped() {
-        output("stopped: Esc pressed twice".into());
+        output(if a.mode == Mode::Drive {
+            "stopped: user took over or pressed Esc twice".into()
+        } else {
+            "stopped: Esc pressed twice".into()
+        });
     }
     if !released.is_empty() {
         output(format!("released: {}", released.join(", ")));
@@ -288,6 +300,9 @@ fn wait_for_task<T: Transport>(
         let event = c.pump(remaining.min(Duration::from_millis(100)))?;
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
+        }
+        if let Some(BrainEvent::Error(ref e)) = event {
+            return Err(format!("brain error {}: {}", e.code, e.message));
         }
         if let Some(BrainEvent::TaskUpdated(t)) = event {
             match t.state.as_str() {

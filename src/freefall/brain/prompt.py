@@ -284,6 +284,13 @@ def system_prompt(
         prompt = prompt.replace(_MAC_SPOTLIGHT_LINE, _MAC_OPEN_LINES).replace(
             "wait MS ", OPEN_COMMAND_LINE + "wait MS ", 1
         )
+    if app_client and not guide and platform == "windows":
+        prompt = prompt.replace(
+            _WINDOWS_SHORTCUTS.splitlines()[0],
+            '- In a private session, use open "Notepad" or open "mspaint" only for a new window of '
+            "the bound app. For a new window always issue open first even if older windows are visible. "
+            'End the turn. Then use type #N "text" on the new document element. Do not use Start or alt+tab.',
+        )
     if not draw:
         prompt = prompt.replace(DRAW_SECTION, "")
     if space == "norm1000":
@@ -303,7 +310,7 @@ def build_context(
     task: str,
     frame: Frame,
     turn: int,
-    max_turns: int,
+    max_turns: int | None,
     held: str,
     confirmed: list[str],
     feedback: list[str],
@@ -373,5 +380,6 @@ def build_context(
             "original screen. Assume every confirmed command worked. Do NOT repeat confirmed commands: "
             'continue with the next steps of the task, and write done "summary" once all steps are emitted.'
         )
-    lines.append(f"Turn {turn} of {max_turns}. Reply with command lines only.")
+    limit = "" if max_turns is None else f" of {max_turns}"
+    lines.append(f"Turn {turn}{limit}. Reply with command lines only.")
     return "\n".join(lines)

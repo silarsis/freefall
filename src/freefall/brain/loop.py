@@ -212,6 +212,7 @@ class BrainConfig:
     # the system, reach another app or copy the whole screen. Refused here
     # like Background's, with the rest of that turn.
     private_drive: bool = False
+    ongoing: bool = False
 
 
 # macOS chords loginwindow handles even when posted to one app's process
@@ -359,6 +360,17 @@ class CommandSink(Protocol):
     def release_all(self) -> list[OSEvent]: ...
 
 
+def document_goal(task: str) -> tuple[str, str] | None:
+    """Only a complete, literal open-and-type request can use exact UIA evidence."""
+    match = re.fullmatch(
+        r'open (?:a new |new )?([\w.-]+)(?: window)?(?:,? (?:and |then )?)type (?:exactly )?'
+        r'"([^"\r\n]+)"(?: without saving(?: it)?| and leave it unsaved)?[.!]?',
+        task.strip(),
+        re.I,
+    )
+    return (match[1].casefold().removesuffix(".exe"), match[2]) if match else None
+
+
 class Brain:
     # A mutating line, or a line a `point` returns, that is denied, declined
     # or fails stops the run (public #296): the lines after it were planned
@@ -481,6 +493,10 @@ class Brain:
         self._seq_at_mutation: int | None = None  # the ring's newest frame seq before that command
         self._watchers: list[asyncio.Task] = []  # app-response clocks, outlive their turn
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
+        self._last_action = ""
+        self._document_goal: tuple[str, str] | None = None
+        self._new_editor = False
+        self._document_verified = False
         self._turn_mutated = False
         self._model_failed = False  # the last turn ended because the model call failed
         self._turn_commands = 0  # command lines of the current turn handed to the dispatcher
@@ -1445,6 +1461,21 @@ class Brain:
             self._last_dispatch_t = timing.dispatched_t
             self._last_dispatch_client_t = res.posted_client_t
             if res.error is None:
+                self._last_action = cmd.verb
+                self._document_verified = bool(
+                    self._document_goal and self._new_editor and cmd.verb == "el_type"
+                    and res.observed_via == "ax-new-document-verified"
+                    and cmd.args["text"] == self._document_goal[1]
+                )
+                self._new_editor = bool(
+                    self._document_goal and cmd.verb == "open" and res.observed_via == "app-launch"
+                    and cmd.args["text"].casefold().removesuffix(".exe") == self._document_goal[0]
+                )
+                if self._new_editor:
+                    self.feedback.append(
+                        'The requested new window is open. Type the requested text once using type #N "text" '
+                        "with the new document element number. Do not reopen or save."
+                    )
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
                 self._seq_at_mutation = seq0
                 self._last_posted_client_t = res.posted_client_t
@@ -1711,7 +1742,7 @@ class Brain:
             task=self.task,
             frame=frame,
             turn=turn,
-            max_turns=self.cfg.max_turns,
+            max_turns=None if self.cfg.ongoing else self.cfg.max_turns,
             held=self.executor.held.describe(),
             confirmed=self.confirmed,
             feedback=self.feedback,
@@ -2198,6 +2229,11 @@ class Brain:
             self.feedback.append(f"You wrote done, but {why}. Check the screen and continue, or say what went wrong.")
             return 0.0
         self._verify_held = None
+        if self._document_goal and not self._document_verified:
+            self.feedback.append(
+                "The new document and exact text were not verified. Check before repeating any action."
+            )
+            return 0.0
         if self._frames_held_now() and (why := await self._wait_frames()) is not None:
             self.print(f"done not judged: the app is holding screen frames ({why})")
             self._verify_held = why
@@ -2241,6 +2277,12 @@ class Brain:
 
     async def _run(self, task: str) -> RunResult:
         self.task = task
+        self._last_action = ""
+        windows_client = self.cfg.app_client and resolve_platform(self.cfg.platform) == "windows"
+        self._document_goal = (
+            document_goal(task) if windows_client and self.cfg.background and not self.cfg.dry_run else None
+        )
+        self._new_editor = self._document_verified = False
         start = self.clock.now()
         if self.tasks.active() is None:
             if self.note_task_id is None:
@@ -2259,12 +2301,12 @@ class Brain:
         result = RunResult("max_turns")
         turn = 0
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
-        while turn < self.cfg.max_turns:
+        while self.cfg.ongoing or turn < self.cfg.max_turns:
             if self.killswitch.stopped:
                 result.status = "stopped"
                 result.summary = self.killswitch.reason or "stopped"
                 break
-            if self.clock.now() - start > self.cfg.max_seconds:
+            if not self.cfg.ongoing and self.clock.now() - start > self.cfg.max_seconds:
                 result.status = "timeout"
                 break
             if self.interrupted.is_set():
@@ -2285,6 +2327,8 @@ class Brain:
             early = None
             if (
                 self._turn_mutated
+                and self._last_action != "open"  # Let the planner see the newly opened window.
+                and self._document_goal is None
                 and not self._refused_turn  # let the planner act on the refusal before judging completion
                 and not self._stroke_capped  # a drawing cut at the stroke limit is not finished
                 and self.cfg.early_done_threshold is not None
@@ -2370,6 +2414,17 @@ class Brain:
                 result.status, result.summary = "asked", self.said[-1]
                 self._log("asked", turn=turn, said=self.said[-1])
                 break
+            if self._document_goal and self._last_action in ("type", "el_type") and not self._document_verified:
+                # A posted write with missing or mismatched evidence is unsafe to repeat.
+                result.status = "unverified"
+                result.error = "Could not verify the exact text in the new document. Typing was not repeated."
+                break
+            if self._document_verified and not self._refused_turn and not self.interrupted.is_set():
+                await self._settle()
+                result.status, result.verified_p = "done", 1.0
+                result.summary = "New document text verified by Windows accessibility readback."
+                self._log("document_verified", turn=turn)
+                break
             if self._done_summary is not None:
                 summary = self._done_summary
                 acted = self._last_mutating_cmd is not None
@@ -2385,7 +2440,7 @@ class Brain:
                     )
                     if self._after_repeat(changes0, result):
                         break
-                    if turn < self.cfg.max_turns:
+                    if self.cfg.ongoing or turn < self.cfg.max_turns:
                         self._done_summary = None
                         continue
                     result.status, result.summary = "unverified", summary
@@ -2408,7 +2463,7 @@ class Brain:
                     # attempt before a retry, including a skipped last turn.
                     if not self.cfg.dry_run and self._after_repeat(changes0, result):
                         break
-                    if not self.cfg.dry_run and turn < self.cfg.max_turns:
+                    if not self.cfg.dry_run and (self.cfg.ongoing or turn < self.cfg.max_turns):
                         self.print(f"not done yet: step_done p={p:.2f} < {self.cfg.done_threshold}, continuing")
                         self.feedback.append(
                             f"Verifier thinks the task is not done yet (p={p:.2f}). Check the screen and continue."
