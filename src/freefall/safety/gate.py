@@ -1049,6 +1049,10 @@ def ansi_c_strings(text: str, quotes: bool = True, cut: bool = True, legacy: boo
     every $' starts one. With cut, a NUL drops the rest of its string.
     With legacy, case, esac and $(( are read as #340 read them
     (_bash_reading). Linear: every character is read once."""
+    # Both readers copy every character until a dollar-prefixed quote.
+    # Ordinary text needs no shell context scan, even for legacy readings.
+    if "$'" not in text and '$"' not in text:
+        return text
     if quotes:
         return _bash_reading(text, cut, legacy)
     out: list[str] = []
