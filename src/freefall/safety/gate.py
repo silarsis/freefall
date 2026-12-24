@@ -1398,6 +1398,9 @@ def normalize_for_deny(text: str) -> str:
     # reading it another way can only add a deny.
     # main's reading before #340 (ansi_c_strings_v1) comes first and as it
     # was, so this is never laxer than main.
+    # Cut and uncut readings differ only for a literal or escaped NUL.
+    # Keep the quote and legacy variants independently in both cases.
+    may_have_nul = "\0" in out or "\\" in out
     readings = dict.fromkeys(
         [ansi_c_strings_v1(out)]
         + [
@@ -1410,6 +1413,7 @@ def normalize_for_deny(text: str) -> str:
                 (False, True, False),
                 (False, False, False),
             )
+            if c or may_have_nul
         ]
     )
     done = []
